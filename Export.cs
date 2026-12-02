@@ -136,4 +136,175 @@ public static class ExcelXmlToCsvConverter
             {
                 if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "sheet")
                 {
-         
+                    var name = reader.GetAttribute("name");
+                    string rId = null;
+
+                    if (reader.MoveToFirstAttribute())
+                    {
+                        do
+                        {
+                            if (reader.LocalName == "id")
+                            {
+                                rId = reader.Value;
+                                break;
+                            }
+                        } while (reader.MoveToNextAttribute());
+                        reader.MoveToElement();
+                    }
+
+                    string path;
+                    if (!string.IsNullOrEmpty(name) && rId != null && relMap.TryGetValue(rId, out path))
+                    {
+                        result.Add(new SheetInfo { Name = name, EntryPath = path });
+                    }
+                }
+            }
+        }
+
+        return result;
+    }
+
+    private static void ExportSheetToCsv(ZipArchiveEntry sheetEntry, List<string> sharedStrings, string csvPath)
+    {
+        var encoding = new UTF8Encoding(false);
+
+        using (var stream = sheetEntry.Open())
+        using (var reader = XmlReader.Create(stream))
+        using (var writer = new StreamWriter(csvPath, false, encoding))
+        {
+            while (reader.Read())
+            {
+                if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "row")
+                {
+                    if (reader.IsEmptyElement)
+                    {
+                        writer.WriteLine();
+                        continue;
+                    }
+
+                    var rowCells = new Dictionary<int, string>();
+                    int maxColIndex = -1;
+
+                    using (var rowSub = reader.ReadSubtree())
+                    {
+                        rowSub.Read(); // <row> 自身を読み飛ばす
+
+                        while (!rowSub.EOF)
+                        {
+                            if (rowSub.NodeType == XmlNodeType.Element && rowSub.LocalName == "c")
+                            {
+                                var cellRef = rowSub.GetAttribute("r");
+                                var cellType = rowSub.GetAttribute("t");
+                                int colIndex = GetColumnIndex(cellRef);
+
+                                string rawValue = string.Empty;
+
+                                if (!rowSub.IsEmptyElement)
+                                {
+                                    using (var cellSub = rowSub.ReadSubtree())
+                                    {
+                                        cellSub.Read(); // <c> 自身を読み飛ばす
+
+                                        while (!cellSub.EOF)
+                                        {
+                                            if (cellSub.NodeType == XmlNodeType.Element)
+                                            {
+                                                if (cellSub.LocalName == "v" || cellSub.LocalName == "t")
+                                                {
+                                                    rawValue = cellSub.ReadElementContentAsString();
+                                                    continue;
+                                                }
+                                            }
+                                            cellSub.Read();
+                                        }
+                                    }
+                                }
+
+                                string resolvedValue = ResolveCellValue(cellType, rawValue, sharedStrings);
+                                if (colIndex >= 0)
+                                {
+                                    rowCells[colIndex] = resolvedValue;
+                                    if (colIndex > maxColIndex) maxColIndex = colIndex;
+                                }
+
+                                continue;
+                            }
+                            rowSub.Read();
+                        }
+                    }
+
+                    if (maxColIndex >= 0)
+                    {
+                        var fields = new string[maxColIndex + 1];
+                        for (int i = 0; i <= maxColIndex; i++)
+                        {
+                            string val;
+                            fields[i] = rowCells.TryGetValue(i, out val) ? EscapeCsvField(val) : string.Empty;
+                        }
+                        writer.WriteLine(string.Join(",", fields));
+                    }
+                    else
+                    {
+                        writer.WriteLine();
+                    }
+                }
+            }
+        }
+    }
+
+    private static string ResolveCellValue(string cellType, string rawValue, List<string> sharedStrings)
+    {
+        if (string.IsNullOrEmpty(rawValue)) return string.Empty;
+
+        int index;
+        if (cellType == "s" && int.TryParse(rawValue, out index))
+        {
+            return (index >= 0 && index < sharedStrings.Count) ? sharedStrings[index] : string.Empty;
+        }
+
+        return rawValue;
+    }
+
+    private static int GetColumnIndex(string cellReference)
+    {
+        if (string.IsNullOrEmpty(cellReference)) return -1;
+
+        int index = 0;
+        foreach (char ch in cellReference)
+        {
+            if (ch >= 'A' && ch <= 'Z')
+            {
+                index = index * 26 + (ch - 'A' + 1);
+            }
+            else if (ch >= 'a' && ch <= 'z')
+            {
+                index = index * 26 + (ch - 'a' + 1);
+            }
+            else
+            {
+                break;
+            }
+        }
+        return index - 1;
+    }
+
+    private static string EscapeCsvField(string value)
+    {
+        if (value.IndexOfAny(new[] { ',', '"', '\r', '\n' }) >= 0)
+        {
+            return "\"" + value.Replace("\"", "\"\"") + "\"";
+        }
+        return value;
+    }
+
+    private static string SanitizeFileName(string name)
+    {
+        var invalidChars = Path.GetInvalidFileNameChars();
+        var sb = new StringBuilder(name.Length);
+        foreach (char c in name)
+        {
+            sb.Append(Array.IndexOf(invalidChars, c) >= 0 ? '_' : c);
+        }
+        return sb.ToString();
+    }
+}
